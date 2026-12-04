@@ -17,7 +17,7 @@ I always liked tools like TobyBear's MiniHost, SaviHost and Tone2's NanoHost. Bu
 
 The standalone version is an expanded version of the VST3 plugin code, adding features not required by a plugin. This makes it easier to maintain and keep functionality/preset compatibility consistent.
 
-See the demos at the bottom of the page for a few gifs of the Pointer Control in action...
+See the [demos](https://github.com/sl2365/PolyHostInterface/tree/main#demos) at the bottom of the page for a few gifs of the Pointer Control in action...
 
 ## Feature Status
 
