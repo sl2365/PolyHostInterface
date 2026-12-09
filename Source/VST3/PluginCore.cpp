@@ -1147,6 +1147,10 @@ void PluginCore::prepareToPlay(double sampleRate, int samplesPerBlock)
 
         tab->outputGainLinear.setCurrentAndTargetValue(
             outputGainLinear);
+        tab->bypassedThisBlock = tab->bypassed.load(std::memory_order_acquire);
+        tab->bypassTransition.reset(sampleRate, tab->bypassedThisBlock);
+        tab->bypassReleasePending = false;
+        tab->bypassNeedsInitialisation.store(false, std::memory_order_release);
 
         const bool pluginCanBeCalled =
             tab->pluginInstance != nullptr
@@ -1221,6 +1225,37 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             pendingMidiReleaseReset.exchange(
                 false,
                 std::memory_order_acq_rel);
+
+        // Snapshot the UI request once per block. Keep the legacy global MIDI
+        // release only for a source that actually generates downstream MIDI.
+        for (auto* tab : hostedTabs)
+        {
+            if (tab == nullptr)
+                continue;
+            tab->bypassedThisBlock = tab->bypassed.load(std::memory_order_acquire);
+            if (tab->bypassNeedsInitialisation.exchange(false, std::memory_order_acq_rel))
+            {
+                tab->bypassTransition.reset(currentSampleRate, tab->bypassedThisBlock);
+                tab->bypassReleasePending = false;
+                continue;
+            }
+            if (! tab->bypassTransition.setBypassed(tab->bypassedThisBlock))
+                continue;
+
+            const bool midiOnly = tab->pluginInputChannelCount == 0
+                               && tab->pluginOutputChannelCount == 0;
+            if (tab->bypassedThisBlock
+                && (tab->hasProducedGeneratedMidi || (midiOnly && tab->pluginProducesMidi)))
+                midiReleaseResetRequested = true;
+
+            if (midiOnly)
+                tab->bypassTransition.reset(currentSampleRate, tab->bypassedThisBlock);
+
+            tab->bypassReleasePending = tab->bypassedThisBlock && ! midiOnly
+                && tab->pluginInstance != nullptr
+                && (tab->pluginType == PluginSlotType::Synth
+                    || tab->pluginAcceptsMidi);
+        }
 
         midiPanicRequested =
             pendingMidiPanic.exchange(
@@ -1357,6 +1392,46 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             tabState.outputGainLinear.applyGain(
                 audioBuffer,
                 numSamples);
+        };
+
+    auto applyBypassMix =
+        [numSamples](HostedTabState& tab, juce::AudioBuffer<float>& wet,
+                     const juce::AudioBuffer<float>* dry)
+        {
+            auto& transition = tab.bypassTransition;
+            if (transition.isFullyWet())
+                return;
+            if (transition.isFullyBypassed())
+            {
+                if (dry == nullptr)
+                    wet.clear();
+                else
+                    for (int ch = 0; ch < wet.getNumChannels(); ++ch)
+                        wet.copyFrom(ch, 0, *dry, ch, 0, numSamples);
+                return;
+            }
+            for (int sample = 0; sample < numSamples; ++sample)
+            {
+                const float amount = transition.nextWet();
+                for (int ch = 0; ch < wet.getNumChannels(); ++ch)
+                {
+                    const float drySample = dry != nullptr ? dry->getSample(ch, sample) : 0.0f;
+                    wet.setSample(ch, sample, phi::BypassTransition::mix(
+                        wet.getSample(ch, sample), drySample, amount));
+                }
+            }
+        };
+
+    auto releaseMutedTab =
+        [this, numSamples](HostedTabState& tab, juce::MidiBuffer& midi)
+        {
+            if (tab.bypassReleasePending && tab.bypassTransition.isFullyBypassed())
+            {
+                // The tab is already silent/dry: hard note release can no
+                // longer interrupt its audible fade, or affect other tabs.
+                midi.addEvents(midiReleaseResetScratchBuffer, 0, numSamples, 0);
+                tab.bypassReleasePending = false;
+            }
         };
 
     auto midiEventsMatch =
@@ -1779,7 +1854,7 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
                 }
 
                 const auto& sourceMidi =
-                    sourceTab->hasProducedGeneratedMidi
+                    ! sourceTab->bypassedThisBlock && sourceTab->hasProducedGeneratedMidi
                         ? sourceTab->midiScratchBuffer
                         : sourceTab->midiInputScratchBuffer;
 
@@ -1807,7 +1882,7 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
 
             if (tab == nullptr
                 || tab->pluginInstance == nullptr
-                || tab->bypassed
+                || tab->bypassedThisBlock
                 || tab->processingQuarantined.load(
                     std::memory_order_acquire))
             {
@@ -1815,7 +1890,7 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             }
 
             return phi_midi_routing::isMidiOnlyProcessor(
-                tab->bypassed,
+                tab->bypassedThisBlock,
                 tab->processingQuarantined.load(
                     std::memory_order_acquire),
                 tab->pluginProducesMidi
@@ -1893,7 +1968,8 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
 
         if (tab == nullptr
             || (! usingAdvancedRouting
-                && (tab->bypassed
+                && ((tab->bypassedThisBlock && tab->bypassTransition.isFullyBypassed()
+                     && ! tab->bypassReleasePending)
                     || tab->processingQuarantined.load(
                         std::memory_order_acquire))))
         {
@@ -2130,12 +2206,24 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
         [this,
          &advancedGraph,
          &finalOutput,
-         &addAudioBusToBuffer](
+         &addAudioBusToBuffer, numSamples](
             int sourceTabIndex,
             const juce::AudioBuffer<float>& sourceBuffer)
         {
             if (advancedGraph == nullptr)
                 return;
+
+            for (const auto& feedback : advancedGraph->feedbackConnections)
+            {
+                const auto& c = feedback.route;
+                if (c.sourceTabIndex != sourceTabIndex) continue;
+                feedback.state->capture(numSamples, [&](int ch, int i)
+                {
+                    const int channel = c.sourceChannelStart + ch;
+                    return channel < sourceBuffer.getNumChannels()
+                        ? sourceBuffer.getSample(channel, i) : 0.0f;
+                });
+            }
 
             for (const auto& connection :
                  advancedGraph->audioConnections)
@@ -2188,6 +2276,23 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
                 }
             }
         };
+
+    // Delayed returns are injected before any FX executes, never into the
+    // forward dependency graph. Missing destinations still consume their slots.
+    if (usingAdvancedRouting && advancedGraph != nullptr)
+        for (const auto& feedback : advancedGraph->feedbackConnections)
+        {
+            const auto& c = feedback.route;
+            auto* tab = fxIndices.contains(c.destinationTabIndex)
+                ? hostedTabs[c.destinationTabIndex] : nullptr;
+            auto* dest = tab != nullptr ? &tab->audioScratchBuffer : nullptr;
+            feedback.state->read(numSamples, [&](int ch, int i, float value)
+            {
+                const int channel = c.destinationChannelStart + ch;
+                if (dest != nullptr && channel < dest->getNumChannels())
+                    dest->addSample(channel, i, value);
+            });
+        }
 
     const int firstActiveFxTab =
         findNextPreparedFxTab(-1);
@@ -2467,7 +2572,7 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             i,
             findMidiSourceForTab(i),
             synthMidi,
-            tab->bypassed
+            tab->bypassedThisBlock
                 && ! usingAdvancedRouting);
 
         auto& synthInputMidi =
@@ -2480,10 +2585,17 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             numSamples,
             0);
 
-        if (usingAdvancedRouting && tab->bypassed)
+        if (tab->bypassedThisBlock)
         {
-            tab->midiRouteReadyThisBlock = true;
-            continue;
+            if (usingAdvancedRouting && tab->bypassTransition.isFullyBypassed()
+                && ! tab->bypassReleasePending)
+            {
+                tab->midiRouteReadyThisBlock = true;
+                continue;
+            }
+            if (usingAdvancedRouting)
+                buildMidiBufferForTab(i, findMidiSourceForTab(i), synthMidi, true);
+            releaseMutedTab(*tab, synthMidi);
         }
 
         const int totalInputChannels =
@@ -2643,7 +2755,7 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             invalidAudioDetected,
             std::memory_order_relaxed);
 
-        if (tab->bypassed)
+        if (tab->bypassedThisBlock && tab->bypassTransition.isFullyBypassed())
         {
             if (usingAdvancedRouting)
                 tab->midiRouteReadyThisBlock = true;
@@ -2651,8 +2763,9 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
         }
 
         applyTabOutputGain(*tab, synthBuffer);
+        applyBypassMix(*tab, synthBuffer, nullptr);
 
-        if (! midiPanicRequested
+        if (! tab->bypassedThisBlock && ! midiPanicRequested
             && ! midiReleaseResetRequested)
         {
             const bool hostedPanicBurst =
@@ -2818,7 +2931,8 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             tab->audioScratchBuffer;
 
         if (usingAdvancedRouting
-            && (tab->bypassed
+            && ((tab->bypassedThisBlock && tab->bypassTransition.isFullyBypassed()
+                 && ! tab->bypassReleasePending)
                 || tab->processingQuarantined.load(
                     std::memory_order_acquire)))
         {
@@ -2837,9 +2951,6 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             routeFxAudioOutput(fxListIndex, fxBuffer);
             continue;
         }
-
-        if (tab->bypassed)
-            continue;
 
         if (tab->midiPreprocessedThisBlock)
         {
@@ -2869,6 +2980,12 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             numSamples,
             0);
 
+        if (tab->bypassedThisBlock)
+        {
+            buildMidiBufferForTab(tabIndex, findMidiSourceForTab(tabIndex), fxMidi, true);
+            releaseMutedTab(*tab, fxMidi);
+        }
+
         const int totalInputChannels =
             tab->pluginInputChannelCount;
 
@@ -2890,6 +3007,22 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
             continue;
         }
 
+        auto& fxBypassBuffer =
+            tab->audioBypassScratchBuffer;
+
+        for (int ch = 0;
+             ch < processChannels;
+             ++ch)
+        {
+            fxBypassBuffer.copyFrom(
+                ch,
+                0,
+                fxBuffer,
+                ch,
+                0,
+                numSamples);
+        }
+
         const int inputChannelsToPreserve =
             juce::jlimit(
                 0,
@@ -2903,22 +3036,6 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
              ++ch)
         {
             fxBuffer.clear(
-                ch,
-                0,
-                numSamples);
-        }
-
-        auto& fxBypassBuffer =
-            tab->audioBypassScratchBuffer;
-
-        for (int ch = 0;
-             ch < processChannels;
-             ++ch)
-        {
-            fxBypassBuffer.copyFrom(
-                ch,
-                0,
-                fxBuffer,
                 ch,
                 0,
                 numSamples);
@@ -3048,7 +3165,7 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
                 invalidAudioDetected,
                 std::memory_order_relaxed);
 
-            if (! midiPanicRequested
+            if (! tab->bypassedThisBlock && ! midiPanicRequested
                 && ! midiReleaseResetRequested)
             {
                 const bool hostedPanicBurst =
@@ -3080,7 +3197,10 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
         }
 
         if (processCompleted)
+        {
             applyTabOutputGain(*tab, fxBuffer);
+            applyBypassMix(*tab, fxBuffer, &fxBypassBuffer);
+        }
 
         routeFxAudioOutput(fxListIndex, fxBuffer);
     }
@@ -3102,7 +3222,7 @@ void PluginCore::processBlock(juce::AudioBuffer<float>& buffer,
         }
 
         const auto& currentOutput =
-            tab->hasProducedGeneratedMidi
+            ! tab->bypassedThisBlock && tab->hasProducedGeneratedMidi
                 ? tab->midiScratchBuffer
                 : tab->midiInputScratchBuffer;
         previousOutput.addEvents(
@@ -3483,6 +3603,7 @@ bool PluginCore::addTab(const juce::String& tabName)
     tab->pointerAdjustSensitivity = 1;
     tab->outputGainLinear.reset(currentSampleRate, 0.02);
     tab->outputGainLinear.setCurrentAndTargetValue(1.0f);
+    tab->bypassTransition.reset(currentSampleRate, false);
 
     fxIndexScratch.ensureStorageAllocated(
         hostedTabs.size() + 1);
@@ -3503,15 +3624,16 @@ bool PluginCore::addTab(const juce::String& tabName)
     return true;
 }
 
-bool PluginCore::closeSelectedTab()
+bool PluginCore::closeTab(int tabIndex)
 {
-    if (! juce::isPositiveAndBelow(selectedTabIndex, hostedTabs.size()))
+    if (! juce::isPositiveAndBelow(tabIndex, hostedTabs.size()))
         return false;
 
+    const int previousSelected = selectedTabIndex;
     discardClosedTabUndoState();
 
-    closedTabUndoIndex = selectedTabIndex;
-    auto* tab = hostedTabs[selectedTabIndex];
+    closedTabUndoIndex = tabIndex;
+    auto* tab = hostedTabs[tabIndex];
     const auto removedRoutingId = tab->routingId;
 
     for (int i = 0; i < advancedRoutingConnections.size(); ++i)
@@ -3543,7 +3665,7 @@ bool PluginCore::closeSelectedTab()
     {
         auto& mapping = macroMappings.getReference(i);
 
-        if (mapping.tabIndex == selectedTabIndex)
+        if (mapping.tabIndex == tabIndex)
         {
             IndexedMacroMapping indexedMapping;
             indexedMapping.index = i;
@@ -3551,7 +3673,7 @@ bool PluginCore::closeSelectedTab()
             closedTabMacroMappings.insert(0, indexedMapping);
             macroMappings.remove(i);
         }
-        else if (mapping.tabIndex > selectedTabIndex)
+        else if (mapping.tabIndex > tabIndex)
         {
             --mapping.tabIndex;
         }
@@ -3559,12 +3681,12 @@ bool PluginCore::closeSelectedTab()
 
     if (lastTouchedParameter.valid)
     {
-        if (lastTouchedParameter.tabIndex == selectedTabIndex)
+        if (lastTouchedParameter.tabIndex == tabIndex)
         {
             closedTabLastTouchedParameter = lastTouchedParameter;
             lastTouchedParameter = {};
         }
-        else if (lastTouchedParameter.tabIndex > selectedTabIndex)
+        else if (lastTouchedParameter.tabIndex > tabIndex)
         {
             --lastTouchedParameter.tabIndex;
         }
@@ -3574,15 +3696,15 @@ bool PluginCore::closeSelectedTab()
     {
         auto& missingPlugin = missingPlugins.getReference(i);
 
-        if (missingPlugin.tabIndex == selectedTabIndex)
+        if (missingPlugin.tabIndex == tabIndex)
             missingPlugins.remove(i);
-        else if (missingPlugin.tabIndex > selectedTabIndex)
+        else if (missingPlugin.tabIndex > tabIndex)
             --missingPlugin.tabIndex;
     }
 
     detachFromHostedPlugin(tab->pluginInstance.get());
     closedTabUndoState.reset(
-        hostedTabs.removeAndReturn(selectedTabIndex));
+        hostedTabs.removeAndReturn(tabIndex));
     removeAdvancedRoutingForNode(removedRoutingId);
 
     if (hostedTabs.isEmpty())
@@ -3593,6 +3715,7 @@ bool PluginCore::closeSelectedTab()
 
     publishAdvancedRoutingGraph();
 
+    selectedTabIndex = previousSelected > tabIndex ? previousSelected - 1 : previousSelected;
     ensureValidSelectedTab();
     rebuildTabModelFromHostedTabs();
     markDirty();
@@ -3729,9 +3852,9 @@ bool PluginCore::undoLastClosedTab()
         }
 
         if (connectionAlreadyExists
-            || advancedConnectionWouldCreateCycle(
+            || (! indexedConnection.connection.feedback && advancedConnectionWouldCreateCycle(
                 indexedConnection.connection.sourceNodeId,
-                indexedConnection.connection.destinationNodeId))
+                indexedConnection.connection.destinationNodeId)))
         {
             continue;
         }
@@ -3775,6 +3898,7 @@ bool PluginCore::clearTab(int tabIndex)
     selectedTab->slot->clearPlugin();
     selectedTab->tabName = "Empty";
     selectedTab->bypassed = false;
+    selectedTab->bypassNeedsInitialisation.store(true, std::memory_order_release);
     selectedTab->outputGainDb.store(0.0f,
                                     std::memory_order_release);
     selectedTab->pointerAdjustMethodOverride = 0;
@@ -3834,7 +3958,7 @@ bool PluginCore::reloadTabPlugin(int tabIndex)
     selectedTab->pluginInstance->getStateInformation(pluginState);
 
     const auto tabName = selectedTab->tabName;
-    const auto bypassed = selectedTab->bypassed;
+    const bool bypassed = selectedTab->bypassed.load(std::memory_order_acquire);
     const auto pointerAdjustMethodOverride = selectedTab->pointerAdjustMethodOverride;
     const auto pointerAdjustSensitivity = selectedTab->pointerAdjustSensitivity;
     const auto pointerJumpPoints = selectedTab->pointerJumpPoints;
@@ -3901,13 +4025,9 @@ void PluginCore::setTabBypassed(int tabIndex, bool shouldBeBypassed)
     if (! juce::isPositiveAndBelow(tabIndex, hostedTabs.size()))
         return;
 
-    if (hostedTabs[tabIndex]->bypassed == shouldBeBypassed)
+    if (hostedTabs[tabIndex]->bypassed.exchange(shouldBeBypassed,
+                                               std::memory_order_acq_rel) == shouldBeBypassed)
         return;
-
-    hostedTabs[tabIndex]->bypassed = shouldBeBypassed;
-
-    if (shouldBeBypassed)
-        requestMidiReleaseReset();
 
     markDirty();
 }
@@ -5274,6 +5394,9 @@ void PluginCore::setRoutingMode(RoutingMode mode)
     {
         ensureAdvancedRoutingInitialised();
         ensureAdvancedMidiRoutingInitialised();
+        if (getRoutingMode() != mode)
+            for (const auto& c : advancedRoutingConnections)
+                if (c.feedback) { publishAdvancedRoutingGraph(); break; }
     }
 
     if (routingMode.exchange(mode, std::memory_order_acq_rel) != mode)
@@ -5439,7 +5562,8 @@ PluginCore::getAdvancedRoutingNodePositions() const
 
 bool PluginCore::advancedConnectionWouldCreateCycle(
     const juce::String& sourceNodeId,
-    const juce::String& destinationNodeId) const
+    const juce::String& destinationNodeId,
+    bool audioOnly) const
 {
     if (sourceNodeId == advancedAudioInputNodeId
         || isAdvancedOutputNode(destinationNodeId))
@@ -5454,7 +5578,7 @@ bool PluginCore::advancedConnectionWouldCreateCycle(
                        std::unordered_set<std::string>&)> canReachSource;
 
     canReachSource =
-        [this, &sourceNodeId, &canReachSource](
+        [this, &sourceNodeId, &canReachSource, audioOnly](
             const juce::String& current,
             std::unordered_set<std::string>& visited) -> bool
         {
@@ -5468,7 +5592,8 @@ bool PluginCore::advancedConnectionWouldCreateCycle(
             for (const auto& connection :
                  advancedRoutingConnections)
             {
-                if (connection.sourceNodeId == current
+                if (! connection.feedback && connection.sourceNodeId == current
+                    && (! audioOnly || connection.type == AdvancedRoutingConnectionType::Audio)
                     && ! isAdvancedOutputNode(
                         connection.destinationNodeId)
                     && canReachSource(
@@ -5494,8 +5619,9 @@ void PluginCore::publishAdvancedRoutingGraph()
     graph->midiConnections.reserve(
         static_cast<size_t>(advancedRoutingConnections.size()));
 
-    for (const auto& connection : advancedRoutingConnections)
+    for (int modelIndex = 0; modelIndex < advancedRoutingConnections.size(); ++modelIndex)
     {
+        const auto& connection = advancedRoutingConnections.getReference(modelIndex);
         if (connection.type
             == AdvancedRoutingConnectionType::Midi)
         {
@@ -5619,7 +5745,20 @@ void PluginCore::publishAdvancedRoutingGraph()
             && destinationValid
             && sourcePortValid
             && destinationPortValid)
-            graph->audioConnections.push_back(resolved);
+        {
+            if (! connection.feedback)
+                graph->audioConnections.push_back(resolved);
+            else if (resolved.sourceTabIndex >= 0 && resolved.destinationTabIndex >= 0
+                     && getHostedTabType(resolved.sourceTabIndex) == PluginSlotType::FX
+                     && getHostedTabType(resolved.destinationTabIndex) == PluginSlotType::FX)
+            {
+                const int channels = juce::jmin(resolved.sourceChannelCount, resolved.destinationChannelCount);
+                if (channels > 0)
+                    graph->feedbackConnections.push_back({ resolved, modelIndex,
+                        std::make_shared<phi::FeedbackReturn>(channels, hostBufferSampleCapacity,
+                            currentSampleRate, connection.feedbackGainDb) });
+            }
+        }
     }
 
     std::atomic_store_explicit(
@@ -5782,8 +5921,12 @@ bool PluginCore::addAdvancedRoutingConnection(
         }
     }
 
-    if (advancedConnectionWouldCreateCycle(sourceNodeId,
-                                           destinationNodeId))
+    const bool cycle = advancedConnectionWouldCreateCycle(sourceNodeId, destinationNodeId);
+    const bool feedback = cycle && type == AdvancedRoutingConnectionType::Audio
+        && getHostedTabType(findTabIndexForRoutingId(sourceNodeId)) == PluginSlotType::FX
+        && getHostedTabType(findTabIndexForRoutingId(destinationNodeId)) == PluginSlotType::FX
+        && advancedConnectionWouldCreateCycle(sourceNodeId, destinationNodeId, true);
+    if (cycle && ! feedback)
     {
         if (errorMessage != nullptr)
             *errorMessage = "That cable would create a routing feedback loop.";
@@ -5796,6 +5939,7 @@ bool PluginCore::addAdvancedRoutingConnection(
     connection.sourceBusIndex = sourceBusIndex;
     connection.destinationNodeId = destinationNodeId;
     connection.destinationBusIndex = destinationBusIndex;
+    connection.feedback = feedback;
     advancedRoutingConnections.add(connection);
     publishAdvancedRoutingGraph();
     markDirty();
@@ -5917,8 +6061,12 @@ bool PluginCore::reconnectAdvancedRoutingConnection(
         advancedRoutingConnections.getReference(originalIndex);
     advancedRoutingConnections.remove(originalIndex);
 
-    if (advancedConnectionWouldCreateCycle(newSourceNodeId,
-                                           newDestinationNodeId))
+    const bool cycle = advancedConnectionWouldCreateCycle(newSourceNodeId, newDestinationNodeId);
+    const bool feedback = cycle && type == AdvancedRoutingConnectionType::Audio
+        && getHostedTabType(findTabIndexForRoutingId(newSourceNodeId)) == PluginSlotType::FX
+        && getHostedTabType(findTabIndexForRoutingId(newDestinationNodeId)) == PluginSlotType::FX
+        && advancedConnectionWouldCreateCycle(newSourceNodeId, newDestinationNodeId, true);
+    if (cycle && ! feedback)
     {
         advancedRoutingConnections.insert(originalIndex,
                                           originalConnection);
@@ -5934,10 +6082,50 @@ bool PluginCore::reconnectAdvancedRoutingConnection(
     replacement.sourceBusIndex = newSourceBusIndex;
     replacement.destinationNodeId = newDestinationNodeId;
     replacement.destinationBusIndex = newDestinationBusIndex;
+    replacement.feedback = feedback;
+    // Reconnected feedback starts muted, including when moving an existing return.
     advancedRoutingConnections.insert(originalIndex, replacement);
     publishAdvancedRoutingGraph();
     markDirty();
     return true;
+}
+
+void PluginCore::setAdvancedFeedbackGain(const AdvancedRoutingConnection& key, float gainDb)
+{
+    if (! std::isfinite(gainDb)) return;
+    gainDb = juce::jlimit(-100.0f, 0.0f, gainDb);
+    for (int i = 0; i < advancedRoutingConnections.size(); ++i)
+    {
+        auto& c = advancedRoutingConnections.getReference(i);
+        if (! c.feedback || c.type != key.type || c.sourceNodeId != key.sourceNodeId
+            || c.destinationNodeId != key.destinationNodeId || c.sourceBusIndex != key.sourceBusIndex
+            || c.destinationBusIndex != key.destinationBusIndex) continue;
+        if (c.feedbackGainDb == gainDb) return;
+        c.feedbackGainDb = gainDb;
+        const auto graph = std::atomic_load_explicit(&resolvedAdvancedGraph, std::memory_order_acquire);
+        if (graph != nullptr)
+            for (const auto& feedback : graph->feedbackConnections)
+                if (feedback.modelIndex == i) feedback.state->setGainDb(gainDb);
+        markDirty();
+        return;
+    }
+}
+
+void PluginCore::setAdvancedFeedbackPosition(const AdvancedRoutingConnection& key, juce::Point<int> position, bool userMoved)
+{
+    for (auto& c : advancedRoutingConnections)
+    {
+        if (! c.feedback || c.type != key.type || c.sourceNodeId != key.sourceNodeId
+            || c.destinationNodeId != key.destinationNodeId || c.sourceBusIndex != key.sourceBusIndex
+            || c.destinationBusIndex != key.destinationBusIndex) continue;
+        if (c.feedbackX == position.x && c.feedbackY == position.y) return;
+        c.feedbackX = position.x;
+        c.feedbackY = position.y;
+        // A visual move must not rebuild the audio graph or clear feedback history.
+        // Automatic placement on session load is not an edit by the user.
+        if (userMoved) markDirty();
+        return;
+    }
 }
 
 void PluginCore::clearAdvancedRoutingConnections()
@@ -6065,6 +6253,7 @@ void PluginCore::refreshHostedPluginCapabilities(
         tab.pluginInputChannelCount = 0;
         tab.pluginOutputChannelCount = 0;
         tab.pluginProducesMidi = false;
+        tab.pluginAcceptsMidi = false;
         return;
     }
 
@@ -6088,6 +6277,7 @@ void PluginCore::refreshHostedPluginCapabilities(
 
     tab.pluginProducesMidi =
         tab.pluginInstance->producesMidi();
+    tab.pluginAcceptsMidi = tab.pluginInstance->acceptsMidi();
 
     auto cacheBuses = [&tab](bool isInput)
     {
@@ -6185,6 +6375,7 @@ void PluginCore::disposeHostedPluginInstance(
     tab.pluginInputChannelCount = 0;
     tab.pluginOutputChannelCount = 0;
     tab.pluginProducesMidi = false;
+    tab.pluginAcceptsMidi = false;
 
     if (tab.pluginInstance == nullptr)
     {
@@ -6673,6 +6864,7 @@ bool PluginCore::loadMainSlotPluginFromDescription(const juce::PluginDescription
 
     selectedTab->pluginProducesMidi =
         instance->producesMidi();
+    selectedTab->pluginAcceptsMidi = instance->acceptsMidi();
 
     DebugLog::write("[PluginLoadDiagnostic] 41 channel query returned | inputs="
                     + juce::String(totalInputChannels)
@@ -6753,10 +6945,9 @@ bool PluginCore::loadMainSlotPluginFromDescription(const juce::PluginDescription
                         .getReference(i)
                         .type
                         == AdvancedRoutingConnectionType::Audio
-                    && advancedRoutingConnections
-                        .getReference(i)
-                        .destinationNodeId
-                    == selectedTab->routingId)
+                    && (advancedRoutingConnections.getReference(i).destinationNodeId == selectedTab->routingId
+                        || (advancedRoutingConnections.getReference(i).feedback
+                            && advancedRoutingConnections.getReference(i).sourceNodeId == selectedTab->routingId)))
                 {
                     advancedRoutingConnections.remove(i);
                 }
@@ -6769,6 +6960,7 @@ bool PluginCore::loadMainSlotPluginFromDescription(const juce::PluginDescription
         {
             if (connection.type
                     == AdvancedRoutingConnectionType::Audio
+                && ! connection.feedback
                 && connection.sourceNodeId
                     == selectedTab->routingId)
             {
@@ -7145,6 +7337,7 @@ bool PluginCore::restoreTabFromSessionData(int tabIndex,
                                                         : "Empty";
     clearTabRestoreIssue(*selectedTab);
     selectedTab->bypassed = tabData.bypassed;
+    selectedTab->bypassNeedsInitialisation.store(true, std::memory_order_release);
     selectedTab->outputGainDb.store(
         juce::jlimit(-12.0f, 12.0f, tabData.outputGainDb),
         std::memory_order_release);

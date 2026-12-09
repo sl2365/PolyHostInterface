@@ -44,6 +44,7 @@ public:
                      juce::Rectangle<float> sourceFreeZone,
                      juce::Rectangle<int> sourceBounds);
 
+    bool jumpToAdjacentPoint(int dx, int dy);
     void panX(int midiValue);
     void panY(int midiValue);
     void panXRelative(int delta);
@@ -93,6 +94,7 @@ private:
     float virtualX = 0.0f;
     float virtualY = 0.0f;
 
+    bool manualJumpActive = false;
     int selectedJumpPoint = -1;
     int currentX = 0;
     int currentY = 0;

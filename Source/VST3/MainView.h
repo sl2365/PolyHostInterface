@@ -894,7 +894,7 @@ private:
                           int topLevelMenuIndex) override;
     void timerCallback() override;
 
-    void refreshFromCore();
+    void refreshFromCore(bool preserveHostedEditor = false);
     void refreshMacroMappingsView();
     void refreshDirtyUiOnly();
     void refreshHostedEditor();

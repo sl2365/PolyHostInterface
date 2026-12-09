@@ -29,6 +29,11 @@ struct AdvancedRoutingConnection
     juce::String destinationNodeId;
     int sourceBusIndex = 0;
     int destinationBusIndex = 0;
+    bool feedback = false;
+    float feedbackGainDb = -100.0f;
+    // Visual position only; -1 means automatic placement.
+    int feedbackX = -1;
+    int feedbackY = -1;
 };
 
 struct AdvancedRoutingNodePosition

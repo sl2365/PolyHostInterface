@@ -1,5 +1,6 @@
 #include "AdvancedRoutingView.h"
 #include "ButtonStyling.h"
+#include "FeedbackModulePlacement.h"
 
 namespace
 {
@@ -17,6 +18,49 @@ namespace
     constexpr auto outputPortColour = outputNodeBorderColour;
     constexpr auto cableColour = 0xFF3A7BD5;
     constexpr auto midiColour = 0xFFE67E22;
+    constexpr auto feedbackColour = 0xFFDD6DF1;
+
+    // Rotary geometry and neutral colours from Template v0.1.41.
+    class FeedbackKnobLookAndFeel final : public juce::LookAndFeel_V4
+    {
+    public:
+        void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
+                              float position, float startAngle, float endAngle, juce::Slider& slider) override
+        {
+            const auto radius = static_cast<float>(juce::jmin(width, height)) * 0.40f + 2.0f;
+            const auto centre = juce::Point<float>(static_cast<float>(x + width) * 0.5f,
+                                                   static_cast<float>(y + height) * 0.5f);
+            const auto angle = startAngle + position * (endAngle - startAngle);
+            auto indicator = juce::Colour(feedbackColour);
+            if (slider.isMouseOverOrDragging()) indicator = indicator.brighter(0.10f);
+            const juce::PathStrokeType stroke(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+            juce::Path track;
+            track.addCentredArc(centre.x, centre.y, radius, radius, 0.0f, startAngle, endAngle, true);
+            g.setColour(juce::Colour(0xff343940));
+            g.strokePath(track, stroke);
+            if (std::abs(angle - startAngle) > 0.0001f)
+            {
+                juce::Path fill;
+                fill.addCentredArc(centre.x, centre.y, radius, radius, 0.0f, startAngle, angle, true);
+                g.setColour(indicator);
+                g.strokePath(fill, stroke);
+            }
+            g.setColour(juce::Colour(0xff2b3036));
+            g.fillEllipse(centre.x - radius * 0.72f, centre.y - radius * 0.72f,
+                          radius * 1.44f, radius * 1.44f);
+            g.setColour(indicator);
+            g.drawLine(centre.x, centre.y, centre.x + std::sin(angle) * radius * 0.58f,
+                       centre.y - std::cos(angle) * radius * 0.58f, 2.0f);
+        }
+    };
+
+    bool sameFeedbackConnection(const AdvancedRoutingConnection& a, const AdvancedRoutingConnection& b)
+    {
+        return a.feedback && b.feedback && a.type == b.type
+            && a.sourceNodeId == b.sourceNodeId && a.destinationNodeId == b.destinationNodeId
+            && a.sourceBusIndex == b.sourceBusIndex && a.destinationBusIndex == b.destinationBusIndex;
+    }
+
 }
 
 class AdvancedRoutingView::Canvas::NodeControls final
@@ -369,6 +413,42 @@ private:
     ButtonStyling::StatusIconButton soloButton;
 };
 
+class AdvancedRoutingView::Canvas::FeedbackControls final : public juce::Component
+{
+public:
+    FeedbackControls(Canvas& canvasIn, int index, float gainDb)
+        : canvas(canvasIn), connectionIndex(index)
+    {
+        setInterceptsMouseClicks(false, true);
+        knob.setLookAndFeel(&lookAndFeel);
+        knob.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        knob.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        knob.setRange(-100.0, 0.0, 0.1);
+        knob.setDoubleClickReturnValue(true, -100.0);
+        knob.setWantsKeyboardFocus(false);
+        knob.setTooltip("FEEDBACK GAIN | Adjust the returned signal level; double-click to mute");
+        knob.setValue(gainDb, juce::dontSendNotification);
+        knob.onValueChange = [this]
+        {
+            if (! juce::isPositiveAndBelow(connectionIndex, canvas.connectionEntries.size())) return;
+            auto& connection = canvas.connectionEntries.getReference(connectionIndex);
+            connection.feedbackGainDb = static_cast<float>(knob.getValue());
+            if (canvas.owner.onSetFeedbackGain)
+                canvas.owner.onSetFeedbackGain(connection, connection.feedbackGainDb);
+            canvas.repaint();
+        };
+        addAndMakeVisible(knob);
+    }
+    ~FeedbackControls() override { knob.setLookAndFeel(nullptr); }
+    int getConnectionIndex() const noexcept { return connectionIndex; }
+    void resized() override { knob.setBounds((getWidth() - 62) / 2, 25, 62, 62); }
+private:
+    Canvas& canvas;
+    int connectionIndex;
+    FeedbackKnobLookAndFeel lookAndFeel;
+    juce::Slider knob;
+};
+
 class AdvancedRoutingView::Canvas::DragOverlay final
     : public juce::Component
 {
@@ -482,6 +562,7 @@ void AdvancedRoutingView::Canvas::setModel(
     hasValidDragPosition = false;
     dragOverlay->setVisible(false);
 
+    appendFeedbackNodes();
     rebuildNodeControls();
     updateCanvasSizeFromNodes();
     repaint();
@@ -524,12 +605,74 @@ void AdvancedRoutingView::Canvas::updateNodeControlState(
     }
 }
 
+void AdvancedRoutingView::Canvas::appendFeedbackNodes()
+{
+    for (int i = 0; i < connectionEntries.size(); ++i)
+    {
+        auto& connection = connectionEntries.getReference(i);
+        if (! connection.feedback) continue;
+        const auto source = getNodeBounds(nodeEntries.getReference(findNodeIndex(connection.sourceNodeId)));
+        const auto destination = getNodeBounds(nodeEntries.getReference(findNodeIndex(connection.destinationNodeId)));
+        NodeEntry node;
+        node.kind = NodeKind::Feedback;
+        node.feedbackConnectionIndex = i;
+        node.label = "FEEDBACK";
+        const auto preferred = connection.feedbackX >= 0 && connection.feedbackY >= 0
+            ? juce::Point<int>(connection.feedbackX, connection.feedbackY)
+            : juce::Point<int>((source.getCentreX() + destination.getCentreX() - feedbackWidth) / 2,
+                               juce::jmax(source.getBottom(), destination.getBottom()) + 35);
+        node.position = snapPositionToGrid(preferred);
+        nodeEntries.add(node);
+        const int index = nodeEntries.size() - 1;
+        auto& placed = nodeEntries.getReference(index);
+        const auto origin = placed.position;
+        int bottom = 0;
+        for (int j = 0; j < index; ++j)
+            bottom = juce::jmax(bottom, getNodeBounds(nodeEntries.getReference(j)).getBottom());
+        const auto fallback = snapPositionToGrid({ origin.x, bottom + moduleGap + gridSnapSize });
+        const auto free = phi::findFeedbackModulePosition({ origin.x, origin.y }, gridSnapSize, fallback.y,
+            [this, index](phi::FeedbackModulePosition candidate)
+            {
+                return isNodePositionOverlapping(index, { candidate.x, candidate.y });
+            });
+        placed.position = { free.x, free.y };
+        if (connection.feedbackX != free.x || connection.feedbackY != free.y)
+        {
+            connection.feedbackX = free.x;
+            connection.feedbackY = free.y;
+            if (owner.onFeedbackMoved) owner.onFeedbackMoved(connection, placed.position, false);
+        }
+    }
+}
+
+int AdvancedRoutingView::Canvas::findFeedbackNodeIndex(const AdvancedRoutingConnection& connection) const
+{
+    if (! connection.feedback) return -1;
+    for (int i = 0; i < nodeEntries.size(); ++i)
+    {
+        const auto& node = nodeEntries.getReference(i);
+        if (node.kind == NodeKind::Feedback
+            && juce::isPositiveAndBelow(node.feedbackConnectionIndex, connectionEntries.size())
+            && sameFeedbackConnection(connection, connectionEntries.getReference(node.feedbackConnectionIndex)))
+            return i;
+    }
+    return -1;
+}
+
 void AdvancedRoutingView::Canvas::rebuildNodeControls()
 {
     nodeControls.clear();
+    feedbackControls.clear();
 
     for (const auto& node : nodeEntries)
     {
+        if (node.kind == NodeKind::Feedback)
+        {
+            auto* controls = feedbackControls.add(new FeedbackControls(*this, node.feedbackConnectionIndex,
+                connectionEntries.getReference(node.feedbackConnectionIndex).feedbackGainDb));
+            addAndMakeVisible(controls);
+            continue;
+        }
         if (node.kind != NodeKind::Synth
             && node.kind != NodeKind::Effect)
         {
@@ -547,6 +690,10 @@ void AdvancedRoutingView::Canvas::rebuildNodeControls()
 
 void AdvancedRoutingView::Canvas::updateNodeControlBounds()
 {
+    for (auto* controls : feedbackControls)
+        for (const auto& node : nodeEntries)
+            if (node.kind == NodeKind::Feedback && node.feedbackConnectionIndex == controls->getConnectionIndex())
+                controls->setBounds(getNodeBounds(node));
     for (auto* controls : nodeControls)
     {
         const int nodeIndex = findNodeIndex(
@@ -797,6 +944,8 @@ AdvancedRoutingView::Canvas::getNodeBounds(const NodeEntry& node) const
 {
     if (node.kind == NodeKind::Output)
         return getOutputModuleBounds();
+    if (node.kind == NodeKind::Feedback)
+        return { node.position.x, node.position.y, feedbackWidth, feedbackHeight };
 
     return { node.position.x,
              node.position.y,
@@ -1051,6 +1200,21 @@ juce::Path AdvancedRoutingView::Canvas::makeConnectionPath(
         return {};
     }
 
+    const int feedbackNodeIndex = findFeedbackNodeIndex(connection);
+    if (feedbackNodeIndex >= 0)
+    {
+        const auto& source = nodeEntries.getReference(sourceIndex);
+        const auto& destination = nodeEntries.getReference(destinationIndex);
+        const auto bounds = getNodeBounds(nodeEntries.getReference(feedbackNodeIndex)).toFloat();
+        const juce::Point<float> input(bounds.getRight(), bounds.getCentreY());
+        const juce::Point<float> output(bounds.getX(), bounds.getCentreY());
+        auto path = makeCablePath(getOutputPort(source, connection.sourceBusIndex), input,
+                                 getOutputPortDirection(source, connection.sourceBusIndex), { 1.0f, 0.0f });
+        path.addPath(makeCablePath(output, getInputPort(destination, connection.destinationBusIndex),
+                                   { -1.0f, 0.0f }, getInputPortDirection(destination, connection.destinationBusIndex)));
+        return path;
+    }
+
     return makeCablePath(
         connection.type == AdvancedRoutingConnectionType::Midi
             ? getMidiOutputPort(
@@ -1211,10 +1375,11 @@ int AdvancedRoutingView::Canvas::findConnectionAt(
 {
     for (int i = connectionEntries.size(); --i >= 0;)
     {
+        const auto& connection = connectionEntries.getReference(i);
+        const auto path = makeConnectionPath(connection);
         juce::Path hitPath;
-        juce::PathStrokeType(10.0f).createStrokedPath(
-            hitPath,
-            makeConnectionPath(connectionEntries.getReference(i)));
+        juce::PathStrokeType(10.0f).createStrokedPath(hitPath, path);
+
 
         if (hitPath.contains(position))
             return i;
@@ -1244,6 +1409,10 @@ bool AdvancedRoutingView::Canvas::isConnectionAttachedToSelectedNode(
     const auto& selectedNode =
         nodeEntries.getReference(selectedNodeIndex);
 
+    if (selectedNode.kind == NodeKind::Feedback)
+        return juce::isPositiveAndBelow(selectedNode.feedbackConnectionIndex, connectionEntries.size())
+            && sameFeedbackConnection(connection, connectionEntries.getReference(selectedNode.feedbackConnectionIndex));
+
     if (selectedNode.kind != NodeKind::Output)
     {
         return connection.sourceNodeId == selectedNode.id
@@ -1263,6 +1432,21 @@ void AdvancedRoutingView::Canvas::paintNode(
     const NodeEntry& node) const
 {
     const auto bounds = getNodeBounds(node).toFloat();
+    if (node.kind == NodeKind::Feedback)
+    {
+        g.setColour(juce::Colour(0xff302237));
+        g.fillRoundedRectangle(bounds, 8.0f);
+        g.setColour(juce::Colour(feedbackColour));
+        g.drawRoundedRectangle(bounds, 8.0f, 1.5f);
+        g.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+        g.drawText("FEEDBACK GAIN", bounds.withHeight(24.0f).toNearestInt(), juce::Justification::centred);
+        g.setColour(juce::Colours::lightgrey);
+        g.setFont(juce::Font(juce::FontOptions(12.0f)));
+        const auto db = connectionEntries.getReference(node.feedbackConnectionIndex).feedbackGainDb;
+        g.drawText(juce::String(db, 1) + " dB", bounds.withTop(bounds.getBottom() - 22.0f).toNearestInt(),
+                   juce::Justification::centred);
+        return;
+    }
     juce::Colour fill(nodeColour);
     juce::Colour border(nodeBorderColour);
 
@@ -1526,6 +1710,19 @@ void AdvancedRoutingView::Canvas::paintDraggedNodeOverlay(
     else
         paintNode(g, draggedNode);
 
+    if (draggedNode.kind == NodeKind::Feedback)
+    {
+        for (auto* controls : feedbackControls)
+        {
+            if (controls->getConnectionIndex() != draggedNode.feedbackConnectionIndex) continue;
+            juce::Graphics::ScopedSaveState savedState(g);
+            g.addTransform(juce::AffineTransform::translation(static_cast<float>(controls->getX()),
+                                                               static_cast<float>(controls->getY())));
+            controls->paintEntireComponent(g, true);
+            break;
+        }
+        return;
+    }
     if (draggedNode.kind != NodeKind::Synth
         && draggedNode.kind != NodeKind::Effect)
     {
@@ -1606,7 +1803,7 @@ void AdvancedRoutingView::Canvas::paint(juce::Graphics& g)
             i == selectedConnectionIndex
             || isConnectionAttachedToSelectedNode(connection);
         const bool isHovered = i == hoveredConnectionIndex;
-        auto colour = getCableBaseColour(connection.type);
+        auto colour = connection.feedback ? juce::Colour(feedbackColour) : getCableBaseColour(connection.type);
         float strokeWidth = 2.5f;
 
         if (isHovered)
@@ -1624,11 +1821,13 @@ void AdvancedRoutingView::Canvas::paint(juce::Graphics& g)
         }
 
         g.setColour(colour);
-        g.strokePath(makeConnectionPath(connection),
+        const auto path = makeConnectionPath(connection);
+        g.strokePath(path,
                      juce::PathStrokeType(
                          strokeWidth,
                          juce::PathStrokeType::curved,
                          juce::PathStrokeType::rounded));
+
     }
 
     if (juce::isPositiveAndBelow(cableSourceNodeIndex,
@@ -1708,11 +1907,18 @@ void AdvancedRoutingView::Canvas::paint(juce::Graphics& g)
                 endDirection = { -1.0f, 0.0f };
             }
 
-            g.setColour(getCableBaseColour(connection.type));
-            g.strokePath(makeCablePath(start,
-                                       end,
-                                       startDirection,
-                                       endDirection),
+            g.setColour(connection.feedback ? juce::Colour(feedbackColour) : getCableBaseColour(connection.type));
+            juce::Path preview;
+            const int feedbackIndex = findFeedbackNodeIndex(connection);
+            if (feedbackIndex >= 0)
+            {
+                const auto bounds = getNodeBounds(nodeEntries.getReference(feedbackIndex)).toFloat();
+                preview = makeCablePath(start, { bounds.getRight(), bounds.getCentreY() }, startDirection, { 1.0f, 0.0f });
+                preview.addPath(makeCablePath({ bounds.getX(), bounds.getCentreY() }, end, { -1.0f, 0.0f }, endDirection));
+            }
+            else
+                preview = makeCablePath(start, end, startDirection, endDirection);
+            g.strokePath(preview,
                          juce::PathStrokeType(
                              3.8f,
                              juce::PathStrokeType::curved,
@@ -1800,6 +2006,11 @@ void AdvancedRoutingView::Canvas::mouseMove(
             ? -1
             : findConnectionAt(event.position);
 
+    if (! outputPort.isValid() && ! inputPort.isValid()
+        && juce::isPositiveAndBelow(newHoveredConnectionIndex, connectionEntries.size())
+        && connectionEntries.getReference(newHoveredConnectionIndex).feedback)
+        setTooltip("Feedback return | Adjust gain on module; right-click cable to remove");
+
     if (hoveredConnectionIndex != newHoveredConnectionIndex)
     {
         hoveredConnectionIndex = newHoveredConnectionIndex;
@@ -1836,6 +2047,13 @@ void AdvancedRoutingView::Canvas::mouseDown(
             const auto& node =
                 nodeEntries.getReference(nodeIndexAtPosition);
 
+            if (node.kind == NodeKind::Feedback)
+            {
+                selectedConnectionIndex = node.feedbackConnectionIndex;
+                selectedNodeIndex = -1;
+                removeSelectedConnection();
+                return;
+            }
             if (node.kind == NodeKind::Synth
                 || node.kind == NodeKind::Effect)
             {
@@ -1926,7 +2144,7 @@ void AdvancedRoutingView::Canvas::mouseDown(
     if (nodeIndexAtPosition >= 0)
     {
         draggedNodeIndex = nodeIndexAtPosition;
-        selectedConnectionIndex = -1;
+        selectedConnectionIndex = nodeEntries.getReference(draggedNodeIndex).feedbackConnectionIndex;
         selectedNodeIndex = draggedNodeIndex;
         hoveredConnectionIndex = -1;
         const auto& node = nodeEntries.getReference(draggedNodeIndex);
@@ -1980,6 +2198,20 @@ void AdvancedRoutingView::Canvas::mouseDown(
                         <= position.getDistanceFrom(destinationPosition)
                     ? ReconnectEnd::Source
                     : ReconnectEnd::Destination;
+            const int feedbackIndex = findFeedbackNodeIndex(connection);
+            if (feedbackIndex >= 0)
+            {
+                const auto bounds = getNodeBounds(nodeEntries.getReference(feedbackIndex)).toFloat();
+                const auto sourcePath = makeCablePath(sourcePosition, { bounds.getRight(), bounds.getCentreY() },
+                    getOutputPortDirection(nodeEntries.getReference(sourceIndex), connection.sourceBusIndex), { 1.0f, 0.0f });
+                const auto destPath = makeCablePath({ bounds.getX(), bounds.getCentreY() }, destinationPosition,
+                    { -1.0f, 0.0f }, getInputPortDirection(nodeEntries.getReference(destinationIndex), connection.destinationBusIndex));
+                juce::Point<float> nearSource, nearDest;
+                sourcePath.getNearestPoint(position, nearSource);
+                destPath.getNearestPoint(position, nearDest);
+                reconnectEnd = position.getDistanceFrom(nearSource) <= position.getDistanceFrom(nearDest)
+                    ? ReconnectEnd::Source : ReconnectEnd::Destination;
+            }
             cableEnd = reconnectEnd == ReconnectEnd::Source
                            ? sourcePosition
                            : destinationPosition;
@@ -2036,15 +2268,21 @@ void AdvancedRoutingView::Canvas::mouseDrag(
         ! isNodePositionOverlapping(draggedNodeIndex,
                                     snappedPosition);
 
+    bool hasFeedbackModule = false;
+    for (const auto& entry : nodeEntries)
+        if (entry.kind == NodeKind::Feedback) { hasFeedbackModule = true; break; }
+    const auto displayPosition = hasFeedbackModule
+        ? (snappedPositionIsValid ? snappedPosition : lastValidDragPosition)
+        : newPosition;
     if (node.kind == NodeKind::Output)
     {
         for (auto& outputNode : nodeEntries)
             if (outputNode.kind == NodeKind::Output)
-                outputNode.position = newPosition;
+                outputNode.position = displayPosition;
     }
     else
     {
-        node.position = newPosition;
+        node.position = displayPosition;
     }
 
     if (snappedPositionIsValid)
@@ -2170,9 +2408,9 @@ void AdvancedRoutingView::Canvas::mouseUp(
                                  nodeEntries.size()))
     {
         auto& node = nodeEntries.getReference(draggedNodeIndex);
-        const auto snappedDropPosition = constrainNodePosition(
-            draggedNodeIndex,
-            node.position);
+        const auto snappedDropPosition = node.position == dragStartPosition
+            ? dragStartPosition
+            : constrainNodePosition(draggedNodeIndex, node.position);
         const bool snappedDropPositionIsValid =
             ! isNodePositionOverlapping(draggedNodeIndex,
                                         snappedDropPosition);
@@ -2204,7 +2442,14 @@ void AdvancedRoutingView::Canvas::mouseUp(
         dragOverlay->setVisible(false);
         repaint();
 
-        if (owner.onNodeMoved)
+        if (node.kind == NodeKind::Feedback)
+        {
+            auto& connection = connectionEntries.getReference(node.feedbackConnectionIndex);
+            connection.feedbackX = movedNodePosition.x;
+            connection.feedbackY = movedNodePosition.y;
+            if (owner.onFeedbackMoved) owner.onFeedbackMoved(connection, movedNodePosition, true);
+        }
+        else if (owner.onNodeMoved)
             owner.onNodeMoved(movedNodeId, movedNodePosition);
 
         return;
@@ -2261,8 +2506,8 @@ AdvancedRoutingView::AdvancedRoutingView()
     addAndMakeVisible(titleLabel);
 
     helpLabel.setText(
-        "Blue ports/cables route audio; orange ports/cables route MIDI. Drag from an output dot to connect. Drag either half of a cable to move its nearest end.\n"
-        "Right-click a module for Info or Close. Right-click a cable, or select it and press Delete, to remove.",
+        "Blue = audio; orange = MIDI; purple = feedback. Drag an output dot to an input; drag a cable to reconnect.\n"
+        "Right-click cables to remove; drag feedback modules by their heading. Right-click plugins for Info/Close.",
         juce::dontSendNotification);
     helpLabel.setJustificationType(juce::Justification::centredLeft);
     helpLabel.setColour(juce::Label::textColourId,

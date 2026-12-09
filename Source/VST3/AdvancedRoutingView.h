@@ -11,7 +11,8 @@ public:
         AudioInput,
         Synth,
         Effect,
-        Output
+        Output,
+        Feedback
     };
 
     struct NodeEntry
@@ -46,6 +47,7 @@ public:
         juce::Array<AudioPort> inputPorts;
         juce::Array<AudioPort> outputPorts;
         juce::Point<int> position;
+        int feedbackConnectionIndex = -1;
     };
 
     AdvancedRoutingView();
@@ -96,6 +98,8 @@ public:
     std::function<void(int tabIndex)> onToggleBypass;
     std::function<void(int tabIndex)> onToggleSolo;
     std::function<void(int tabIndex, float gainDb)> onSetOutputGainDb;
+    std::function<void(const AdvancedRoutingConnection&, float)> onSetFeedbackGain;
+    std::function<void(const AdvancedRoutingConnection&, juce::Point<int>, bool)> onFeedbackMoved;
     std::function<void(int tabIndex)> onSelectTab;
     std::function<void(int tabIndex)> onCloseTab;
     std::function<void(int tabIndex,
@@ -141,6 +145,7 @@ private:
 
     private:
         class NodeControls;
+        class FeedbackControls;
         class DragOverlay;
 
         enum class ReconnectEnd
@@ -173,6 +178,8 @@ private:
         static constexpr int moduleSnapDistance = 10;
         static constexpr int nodeWidth = 168;
         static constexpr int nodeHeight = 66;
+        static constexpr int feedbackWidth = 108;
+        static constexpr int feedbackHeight = 110;
         static constexpr int auxiliaryPortSpacing = 12;
         static constexpr int outputModuleWidth = 96;
         static constexpr int outputHeaderHeight = 32;
@@ -236,12 +243,15 @@ private:
         void paintDraggedNodeOverlay(juce::Graphics& g);
         void removeSelectedConnection();
         void rebuildNodeControls();
+        void appendFeedbackNodes();
+        int findFeedbackNodeIndex(const AdvancedRoutingConnection& connection) const;
         void updateNodeControlBounds();
 
         AdvancedRoutingView& owner;
         juce::Array<NodeEntry> nodeEntries;
         juce::Array<AdvancedRoutingConnection> connectionEntries;
         juce::OwnedArray<NodeControls> nodeControls;
+        juce::OwnedArray<FeedbackControls> feedbackControls;
         std::unique_ptr<DragOverlay> dragOverlay;
         int draggedNodeIndex = -1;
         juce::Point<int> dragOffset;

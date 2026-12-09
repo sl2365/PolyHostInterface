@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 # ── VST3 Plugin Version ────────────────────────────────────────────────────────
-set(POLYHOST_VERSION "3.5.9")
+set(POLYHOST_VERSION "3.5.13")
 
 project(PolyHostInterface VERSION ${POLYHOST_VERSION} LANGUAGES C CXX)
 
@@ -12,6 +12,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(PhiHostedMidiRoutingTests
     tests/HostedMidiRoutingTests.cpp
     HostedMidiRouting.h
+    FeedbackReturn.h
 )
 target_compile_features(PhiHostedMidiRoutingTests PRIVATE cxx_std_17)
 

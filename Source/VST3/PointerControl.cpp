@@ -1,5 +1,6 @@
 #include "PointerControl.h"
 #include "DebugLog.h"
+#include "DirectionalJump.h"
 #include <cmath>
 #include <limits>
 
@@ -10,6 +11,8 @@
 void PointerControl::setTargetScreenBounds(juce::Rectangle<int> bounds)
 {
     const bool boundsChanged = (bounds != targetScreenBounds);
+    if (boundsChanged)
+        manualJumpActive = false;
 
     if (boundsChanged && dragActive)
         endDrag();
@@ -77,6 +80,7 @@ void PointerControl::clearTarget()
     restoreCursorIfHidden();
 
     targetScreenBounds = {};
+    manualJumpActive = false;
     jumpPoints.clear();
     freeZones.clear();
     selectedJumpPoint = -1;
@@ -199,6 +203,59 @@ void PointerControl::setFreeZone(bool shouldHaveFreeZone,
     setFreeZones(zones, sourceBounds);
 }
 
+bool PointerControl::jumpToAdjacentPoint(int dx, int dy)
+{
+   #if JUCE_WINDOWS
+    // Do not intercept MIDI-generated menu-navigation keys or active drags.
+    if (!hasTarget() || !hasJumpPoints() || dragActive
+        || leftMouseButtonDown || middleMouseButtonDown || rightMouseButtonDown
+        || cursorUpKeyDown || cursorDownKeyDown)
+        return false;
+
+    POINT p {};
+    if (!GetCursorPos(&p) || !targetScreenBounds.contains((int) p.x, (int) p.y))
+        return false;
+
+    if (std::abs(dx) + std::abs(dy) != 1)
+        return false;
+
+    phi::DirectionalJumpChoice choice;
+    for (int i = 0; i < jumpPoints.size(); ++i)
+    {
+        const auto& point = jumpPoints.getReference(i);
+        if (isPointInFreeZone(point.x, point.y))
+            continue;
+
+        const int x = (int) std::round(point.x);
+        const int y = (int) std::round(point.y);
+        if (!targetScreenBounds.contains(x, y))
+            continue;
+
+        choice.consider(i, x, y, (int) p.x, (int) p.y, dx, dy, laneTolerance);
+    }
+
+    // At the map edge, consume the arrow without moving or wrapping.
+    if (choice.index < 0)
+        return true;
+
+    restoreCursorIfHidden();
+    const auto& point = jumpPoints.getReference(choice.index);
+    currentX = (int) std::round(point.x);
+    currentY = (int) std::round(point.y);
+    virtualX = lockedLaneX = (float) currentX;
+    virtualY = lockedLaneY = (float) currentY;
+    hasLockedLaneX = hasLockedLaneY = true;
+    selectedJumpPoint = choice.index;
+    lastMoveAxis = dx != 0 ? LastMoveAxis::x : LastMoveAxis::y;
+    manualJumpActive = true;
+    moveCursorToCurrentPosition();
+    return true;
+   #else
+    juce::ignoreUnused(dx, dy);
+    return false;
+   #endif
+}
+
 void PointerControl::panX(int midiValue)
 {
     if (!hasTarget())
@@ -206,6 +263,7 @@ void PointerControl::panX(int midiValue)
 
     restoreCursorIfHidden();
 
+    manualJumpActive = false;
     auto norm = juce::jlimit(0.0f, 1.0f, (float) midiValue / 127.0f);
     virtualX = (float) targetScreenBounds.getX() + norm * (float) targetScreenBounds.getWidth();
 
@@ -238,6 +296,7 @@ void PointerControl::panXRelative(int delta)
 
     restoreCursorIfHidden();
 
+    manualJumpActive = false;
     const float pixelsPerStep = (float) targetScreenBounds.getWidth() / 127.0f;
 
     virtualX = juce::jlimit((float) targetScreenBounds.getX(),
@@ -273,6 +332,7 @@ void PointerControl::panY(int midiValue)
 
     restoreCursorIfHidden();
 
+    manualJumpActive = false;
     auto norm = juce::jlimit(0.0f, 1.0f, (float) midiValue / 127.0f);
     virtualY = (float) targetScreenBounds.getY() + norm * (float) targetScreenBounds.getHeight();
 
@@ -305,6 +365,7 @@ void PointerControl::panYRelative(int delta)
 
     restoreCursorIfHidden();
 
+    manualJumpActive = false;
     const float pixelsPerStep = (float) targetScreenBounds.getHeight() / 127.0f;
 
     virtualY = juce::jlimit((float) targetScreenBounds.getY(),
@@ -335,6 +396,9 @@ void PointerControl::panYRelative(int delta)
 
 void PointerControl::updateJumpSelection()
 {
+    if (manualJumpActive)
+        return;
+
     if (isCurrentVirtualPositionInFreeZone())
     {
         const auto adjusted = getFreeZoneAdjustedVirtualPosition();
@@ -1060,6 +1124,7 @@ void PointerControl::handleExternalMouseMove()
 
         restoreCursorIfHidden();
 
+        manualJumpActive = false;
         currentX = p.x;
         currentY = p.y;
         virtualX = (float) currentX;

@@ -1,5 +1,6 @@
 #include "SessionManager.h"
 #include "SeqwencerBridgeProtocol.h"
+#include <cmath>
 
 namespace
 {
@@ -126,7 +127,8 @@ std::unique_ptr<juce::XmlElement> SessionManager::createXmlFromSessionData(const
              session.advancedRoutingConnections)
         {
             auto* connectionXml =
-                routingXml->createNewChildElement("Connection");
+                routingXml->createNewChildElement(connection.feedback && connection.type == AdvancedRoutingConnectionType::Audio
+                    ? "FeedbackConnection" : "Connection");
             connectionXml->setAttribute("source",
                                         connection.sourceNodeId);
             connectionXml->setAttribute("destination",
@@ -135,6 +137,16 @@ std::unique_ptr<juce::XmlElement> SessionManager::createXmlFromSessionData(const
                                         connection.sourceBusIndex);
             connectionXml->setAttribute("destinationBus",
                                         connection.destinationBusIndex);
+
+            if (connection.feedback && connection.type == AdvancedRoutingConnectionType::Audio)
+            {
+                connectionXml->setAttribute("feedbackGainDb", static_cast<double>(connection.feedbackGainDb));
+                if (connection.feedbackX >= 0 && connection.feedbackY >= 0)
+                {
+                    connectionXml->setAttribute("feedbackX", connection.feedbackX);
+                    connectionXml->setAttribute("feedbackY", connection.feedbackY);
+                }
+            }
 
             if (connection.type
                 == AdvancedRoutingConnectionType::Midi)
@@ -283,7 +295,7 @@ bool SessionManager::restoreSessionDataFromXml(const juce::XmlElement& xml,
 
         for (auto* childXml : routingXml->getChildIterator())
         {
-            if (childXml->hasTagName("Connection"))
+            if (childXml->hasTagName("Connection") || childXml->hasTagName("FeedbackConnection"))
             {
                 AdvancedRoutingConnection connection;
                 connection.type =
@@ -310,6 +322,17 @@ bool SessionManager::restoreSessionDataFromXml(const juce::XmlElement& xml,
                     juce::jmax(
                         0,
                         childXml->getIntAttribute("destinationBus", 0));
+
+                connection.feedback = connection.type == AdvancedRoutingConnectionType::Audio
+                    && childXml->hasTagName("FeedbackConnection");
+                const auto feedbackDb = childXml->getDoubleAttribute("feedbackGainDb", -100.0);
+                connection.feedbackGainDb = std::isfinite(feedbackDb)
+                    ? static_cast<float>(juce::jlimit(-100.0, 0.0, feedbackDb)) : -100.0f;
+                if (connection.feedback)
+                {
+                    connection.feedbackX = juce::jlimit(-1, 1000000, childXml->getIntAttribute("feedbackX", -1));
+                    connection.feedbackY = juce::jlimit(-1, 1000000, childXml->getIntAttribute("feedbackY", -1));
+                }
 
                 if (connection.sourceNodeId.isNotEmpty()
                     && connection.destinationNodeId.isNotEmpty())

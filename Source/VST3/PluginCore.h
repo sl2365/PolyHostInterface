@@ -7,6 +7,8 @@
 #include "SessionManager.h"
 #include "TabModel.h"
 #include "SlotModel.h"
+#include "BypassTransition.h"
+#include "FeedbackReturn.h"
 
 class PluginCore : private juce::AudioProcessorListener
 {
@@ -39,7 +41,7 @@ public:
     int getSelectedTabIndex() const;
     void setSelectedTabIndex(int newIndex);
     bool addTab(const juce::String& tabName = {});
-    bool closeSelectedTab();
+    bool closeTab(int tabIndex);
     bool hasClosedTabUndoState() const noexcept;
     bool undoLastClosedTab();
     void discardClosedTabUndoState();
@@ -173,6 +175,8 @@ public:
         int newDestinationBusIndex,
         AdvancedRoutingConnectionType type,
         juce::String* errorMessage = nullptr);
+    void setAdvancedFeedbackGain(const AdvancedRoutingConnection& connection, float gainDb);
+    void setAdvancedFeedbackPosition(const AdvancedRoutingConnection& connection, juce::Point<int> position, bool userMoved);
     void clearAdvancedRoutingConnections();
     void setAdvancedRoutingNodePosition(const juce::String& nodeId,
                                         juce::Point<int> position);
@@ -326,6 +330,7 @@ private:
         juce::Array<AdvancedAudioBusInfo> pluginInputBuses;
         juce::Array<AdvancedAudioBusInfo> pluginOutputBuses;
         bool pluginProducesMidi = false;
+        bool pluginAcceptsMidi = false;
         juce::MidiBuffer midiScratchBuffer;
         juce::MidiBuffer midiInputScratchBuffer;
         juce::MidiBuffer advancedMidiPreviousOutputBuffer;
@@ -364,7 +369,11 @@ private:
         int audioScratchChannelCapacity = 2;
         int audioScratchSampleCapacity = 512;
         juce::String tabName;
-        bool bypassed = false;
+        std::atomic<bool> bypassed { false };
+        std::atomic<bool> bypassNeedsInitialisation { false };
+        bool bypassedThisBlock = false;
+        bool bypassReleasePending = false;
+        phi::BypassTransition bypassTransition;
         std::atomic<float> outputGainDb { 0.0f };
         juce::SmoothedValue<float,
                             juce::ValueSmoothingTypes::Linear> outputGainLinear;
@@ -452,8 +461,16 @@ private:
         int destinationTabIndex = -1;
     };
 
+    struct ResolvedFeedbackConnection
+    {
+        ResolvedAdvancedConnection route;
+        int modelIndex = -1;
+        std::shared_ptr<phi::FeedbackReturn> state;
+    };
+
     struct ResolvedAdvancedGraph
     {
+        std::vector<ResolvedFeedbackConnection> feedbackConnections;
         std::vector<ResolvedAdvancedConnection> audioConnections;
         std::vector<ResolvedAdvancedMidiConnection> midiConnections;
     };
@@ -462,7 +479,8 @@ private:
     void ensureAdvancedMidiRoutingInitialised();
     int findTabIndexForRoutingId(const juce::String& routingId) const;
     bool advancedConnectionWouldCreateCycle(const juce::String& sourceNodeId,
-                                            const juce::String& destinationNodeId) const;
+                                            const juce::String& destinationNodeId,
+                                            bool audioOnly = false) const;
     bool isAdvancedSourcePort(const juce::String& nodeId,
                               int busIndex,
                               AdvancedRoutingConnectionType type) const;

@@ -3413,6 +3413,16 @@ MainView::MainView(PolyHostPluginProcessor& processorIn,
             syncRoutingControlState(tabIndex);
         };
 
+    advancedRoutingView.onSetFeedbackGain = [this](const AdvancedRoutingConnection& connection, float db)
+    {
+        processor.getCore().setAdvancedFeedbackGain(connection, db);
+    };
+
+    advancedRoutingView.onFeedbackMoved = [this](const AdvancedRoutingConnection& connection, juce::Point<int> position, bool userMoved)
+    {
+        processor.getCore().setAdvancedFeedbackPosition(connection, position, userMoved);
+    };
+
     advancedRoutingView.onAddConnection =
         [this](const juce::String& sourceNodeId,
                int sourceBusIndex,
@@ -4226,6 +4236,20 @@ bool MainView::keyPressed(const juce::KeyPress& key)
     {
         sendMidiPanic();
         return true;
+    }
+
+    if (! pointerControlEditModeEnabled
+        && ! showingRoutingView && ! showingMacroMappingsView
+        && ! recordingView.isVisible() && ! isPluginPresetsPopupOpen()
+        && ! key.getModifiers().isAnyModifierKeyDown())
+    {
+        const int code = key.getKeyCode();
+        const int dx = (code == juce::KeyPress::rightKey ? 1 : 0)
+                     - (code == juce::KeyPress::leftKey ? 1 : 0);
+        const int dy = (code == juce::KeyPress::downKey ? 1 : 0)
+                     - (code == juce::KeyPress::upKey ? 1 : 0);
+        if ((dx != 0 || dy != 0) && pointerControl.jumpToAdjacentPoint(dx, dy))
+            return true;
     }
 
     return false;
@@ -5380,8 +5404,10 @@ void MainView::refreshPointerControlTarget()
 
     const bool shouldRefreshPoints = true;
 
-    if (boundsChanged)
+    if (boundsChanged || tabChanged || ! pointerControl.hasTarget())
     {
+        if (tabChanged)
+            pointerControl.clearTarget();
         DebugLog::writeAdvanced("[PointerControl] refreshPointerControlTarget | bounds changed | tabIndex="
                                 + juce::String(tabIndex)
                                 + " | bounds="
@@ -7195,8 +7221,7 @@ void MainView::closeTab(int tabIndex)
         false,
         false);
 
-    core.setSelectedTabIndex(tabIndex);
-    core.getTabModel().selectTab(tabIndex);
+    const bool closingSelectedTab = tabIndex == core.getSelectedTabIndex();
 
     const bool deletedManualBypass =
         juce::isPositiveAndBelow(
@@ -7218,7 +7243,7 @@ void MainView::closeTab(int tabIndex)
     {
         const juce::ScopedLock callbackLock(
             processor.getCallbackLock());
-        tabClosed = core.closeSelectedTab();
+        tabClosed = core.closeTab(tabIndex);
     }
 
     if (tabClosed)
@@ -7250,8 +7275,9 @@ void MainView::closeTab(int tabIndex)
 
         applyEffectiveBypassStates();
         core.getTabModel().selectTab(core.getSelectedTabIndex());
-        clearHostedEditor();
-        refreshFromCore();
+        if (closingSelectedTab)
+            clearHostedEditor();
+        refreshFromCore(! closingSelectedTab);
         repaint();
     }
 }
@@ -8512,7 +8538,7 @@ void MainView::refreshMacroMappingsView()
     macroMappingsView.setUndoAvailable(core.hasMacroMappingsUndoState());
 }
 
-void MainView::refreshFromCore()
+void MainView::refreshFromCore(bool preserveHostedEditor)
 {
     DebugLog::writeAdvanced("[MainView] refreshFromCore | showingRoutingView="
                             + juce::String(showingRoutingView ? "true" : "false")
@@ -8554,7 +8580,11 @@ void MainView::refreshFromCore()
             "[MainView] refreshFromCore | hosted editor refresh deferred while Recording View is visible");
     }
     else if (! showingRoutingView && ! showingMacroMappingsView)
-        refreshHostedEditor();
+    {
+        if (! preserveHostedEditor || hostedEditor == nullptr
+            || hostedEditorInstance != core.getMainPluginInstance())
+            refreshHostedEditor();
+    }
     else
         clearHostedEditor();
 
